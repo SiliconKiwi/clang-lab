@@ -1,0 +1,15 @@
+/out/
+/work/
+*.exe
+*.pdb
+*.obj
+*.ilk
+*.zip
+*.tar.gz
+*.tar.xz
+__pycache__/
+*.py[cod]
+node_modules/
+.vs/
+.env
+/evidence/*.diff
