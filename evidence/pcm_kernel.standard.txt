@@ -1,0 +1,5 @@
+define dso_local noundef float @pcm_kernel(i16 noundef %0) local_unnamed_addr #0 {
+  %2 = sitofp i16 %0 to float
+  %3 = fmul float %2, 0x3F00000000000000
+  ret float %3
+}

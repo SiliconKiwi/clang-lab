@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clang Lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+      <path fill="#b59bff" d="M18 1 33 9.5 26.5 13 18 8.3 9.5 13v10l8.5 4.7 8.5-4.7L33 26.5 18 35 3 26.5v-17Z"/>
+      <path stroke="#d6c8ff" stroke-width="2.2" stroke-linecap="round" d="M16 18h6m-3-3v6m7-3h6m-3-3v6"/>
+    </svg>
+    Clang Lab
+  </div>
+  <button id="sidebarButton" class="iconBtn" data-icon="panel" title="Toggle snippets"></button>
+  <div class="controls">
+    <label class="select"><select id="standard" aria-label="Language standard"><option value="c++20">C++20</option><option value="c++23" selected>C++23</option><option value="c++26">C++26</option></select><i data-icon="chev"></i></label>
+    <label class="select"><select id="opt" aria-label="Optimisation level"><option>-O0</option><option>-O1</option><option selected>-O2</option><option>-O3</option><option>-Os</option></select><i data-icon="chev"></i></label>
+    <label class="toggle" title="Enable the six experimental extensions"><input id="extensions" type="checkbox" role="switch" checked><span></span>Extensions</label>
+    <span class="rule"></span>
+    <button id="check" class="secondary" title="Check syntax without running (Ctrl+Shift+Enter)"><i data-icon="checkdoc"></i>Check</button>
+    <button id="run" class="primary" title="Compile and run (Ctrl+Enter)" disabled><i data-icon="play"></i>Run <kbd>Ctrl ↵</kbd></button>
+  </div>
+</header>
+<main>
+  <aside>
+    <div class="sideTop">
+      <button id="new" class="secondary"><i data-icon="plus"></i>New snippet</button>
+      <button class="iconBtn" id="import" data-icon="upload" title="Open a C++ file"></button>
+      <input type="file" id="file" accept=".cpp,.cc,.cxx,.h,.hpp,.txt" hidden>
+    </div>
+    <nav>
+      <h2>Examples</h2>
+      <div id="examples"></div>
+      <h2>My snippets</h2>
+      <div id="saved"></div>
+    </nav>
+    <button id="help"><i data-icon="book"></i>Quick reference</button>
+  </aside>
+  <button id="scrim" aria-label="Close sidebar"></button>
+  <div class="work">
+  <section class="pane source">
+    <div class="bar">
+      <div class="filename"><span class="cpp">C++</span><span id="name"></span><span id="edited" title="Edited example" hidden>●</span></div>
+      <div class="actions">
+        <button class="iconBtn" id="reset" data-icon="reset" title="Reset example"></button>
+        <button class="iconBtn" id="save" data-icon="save" title="Save as a new snippet (Ctrl+S)"></button>
+        <button class="iconBtn" id="download" data-icon="download" title="Download .cpp"></button>
+      </div>
+    </div>
+    <div class="editor">
+      <div id="gutter" aria-hidden="true"></div>
+      <div class="canvas">
+        <pre id="highlight" aria-hidden="true"></pre>
+        <textarea id="code" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" wrap="off" aria-label="C++ source"></textarea>
+      </div>
+    </div>
+  </section>
+  <div id="split" role="separator" aria-label="Resize editor" aria-orientation="vertical" tabindex="0"></div>
+  <section class="pane result">
+    <div class="bar">
+      <div class="tabs" aria-label="Results">
+        <button data-view="output" class="selected"><i data-icon="terminal"></i>Output</button>
+        <button data-view="asm">Assembly</button>
+        <button data-view="ir">LLVM IR</button>
+      </div>
+      <div class="actions">
+        <button class="iconBtn" id="copy" data-icon="copy" title="Copy results"></button>
+        <button class="iconBtn" id="clear" data-icon="clear" title="Clear results"></button>
+      </div>
+    </div>
+    <div id="results">
+      <div id="status" role="status"></div>
+      <div id="log"></div>
+      <div id="exit"></div>
+    </div>
+    <div class="stdin">
+      <button id="stdinButton" aria-expanded="false"><i data-icon="keyboard"></i>Standard input<span id="inputMark"></span><i data-icon="chev"></i></button>
+      <textarea id="input" spellcheck="false" placeholder="Input for the next run…" aria-label="Standard input" hidden></textarea>
+    </div>
+  </section>
+  </div>
+</main>
+<footer>
+  <div id="version"><span class="led"></span><span id="compiler">Connecting…</span></div>
+  <span id="target"></span><span id="position"></span>
+  <button id="fontDown" title="Decrease font size">A−</button><button id="fontUp" title="Increase font size">A+</button>
+  <span class="encoding">UTF-8</span>
+</footer>
+<dialog id="dialog">
+  <div class="dialogTitle"><h3></h3><button class="iconBtn" id="close" data-icon="close" title="Close"></button></div>
+  <div id="message"></div>
+  <form id="form"><input id="title" maxlength="60" aria-label="Snippet name" required>
+  <div class="dialogActions"><button type="button" id="cancel" class="secondary">Cancel</button><button id="confirm" class="primary">Save</button></div></form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

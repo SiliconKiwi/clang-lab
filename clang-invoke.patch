@@ -1,0 +1,490 @@
+diff --git a/clang/include/clang/Basic/DiagnosticSemaKinds.td b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+index 7180447..3aea406 100644
+--- a/clang/include/clang/Basic/DiagnosticSemaKinds.td
++++ b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+@@ -6519,6 +6519,8 @@ def note_indirect_goto_target : Note<
+   "possible target of %select{indirect|asm}0 goto statement">;
+ def note_protected_by_variable_init : Note<
+   "jump bypasses variable initialization">;
++def note_protected_by_scope_exit : Note<
++  "jump bypasses registration of a scope destructor">;
+ def note_protected_by_variable_nontriv_destructor : Note<
+   "jump bypasses variable with a non-trivial destructor">;
+ def note_protected_by_variable_non_pod : Note<
+@@ -8065,6 +8067,8 @@ def err_bad_dynamic_cast_not_ptr : Error<"cannot use dynamic_cast to convert fro
+ def err_bad_dynamic_cast_not_polymorphic : Error<"%0 is not polymorphic">;
+ 
+ // Other C++ expressions
++def err_invoke_needs_functional : Error<
++  "include <functional> before using the '@' invoke operator">;
+ def err_need_header_before_typeid : Error<
+   "you need to include <typeinfo> before using the 'typeid' operator">;
+ def err_need_header_before_placement_new : Error<
+diff --git a/clang/include/clang/Basic/LangOptions.def b/clang/include/clang/Basic/LangOptions.def
+index 1bcec21..9b06eba 100644
+--- a/clang/include/clang/Basic/LangOptions.def
++++ b/clang/include/clang/Basic/LangOptions.def
+@@ -100,6 +100,7 @@ LANGOPT(CPlusPlus14       , 1, 0, "C++14")
+ LANGOPT(CPlusPlus17       , 1, 0, "C++17")
+ LANGOPT(CPlusPlus20       , 1, 0, "C++20")
+ LANGOPT(CPlusPlus23       , 1, 0, "C++23")
++LANGOPT(ExperimentalInvoke, 1, 0, "experimental C++ invoke and block expressions")
+ LANGOPT(CPlusPlus26       , 1, 0, "C++26")
+ LANGOPT(ObjC              , 1, 0, "Objective-C")
+ BENIGN_LANGOPT(ObjCDefaultSynthProperties , 1, 0,
+diff --git a/clang/include/clang/Basic/TokenKinds.def b/clang/include/clang/Basic/TokenKinds.def
+index 8902a20..c661d07 100644
+--- a/clang/include/clang/Basic/TokenKinds.def
++++ b/clang/include/clang/Basic/TokenKinds.def
+@@ -255,6 +255,9 @@ PUNCTUATOR(coloncolon,          "::")
+ // Objective C support.
+ PUNCTUATOR(at,                  "@")
+ 
++// Distinct from Objective-C's statement and expression introducer.
++PUNCTUATOR(at_invoke,           "@")
++
+ // CUDA support.
+ PUNCTUATOR(lesslessless,          "<<<")
+ PUNCTUATOR(greatergreatergreater, ">>>")
+diff --git a/clang/include/clang/Driver/Options.td b/clang/include/clang/Driver/Options.td
+index 02e5c4c..40b344a 100644
+--- a/clang/include/clang/Driver/Options.td
++++ b/clang/include/clang/Driver/Options.td
+@@ -2066,6 +2066,10 @@ def fconstexpr_steps_EQ : Joined<["-"], "fconstexpr-steps=">, Group<f_Group>,
+   Visibility<[ClangOption, CC1Option]>,
+   HelpText<"Set the maximum number of steps in constexpr function evaluation">,
+   MarshallingInfoInt<LangOpts<"ConstexprStepLimit">, "1048576">;
++def fexperimental_invoke : Flag<["-"], "fexperimental-invoke">, Group<f_Group>,
++  HelpText<"Enable @ invocation, immediate blocks and ~{...} scope destructors in C++23 and later">,
++  Visibility<[ClangOption, CC1Option]>,
++  MarshallingInfoFlag<LangOpts<"ExperimentalInvoke">>;
+ def fexperimental_new_constant_interpreter : Flag<["-"], "fexperimental-new-constant-interpreter">, Group<f_Group>,
+   HelpText<"Enable the experimental new constant interpreter">,
+   Visibility<[ClangOption, CC1Option]>,
+diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
+index e99d2cf..a874f27 100644
+--- a/clang/include/clang/Parse/Parser.h
++++ b/clang/include/clang/Parse/Parser.h
+@@ -1919,7 +1919,9 @@ private:
+     return false;
+   }
+ 
+-  ExprResult ParsePostfixExpressionSuffix(ExprResult LHS);
++  ExprResult ParseInvokeExpression();
++  ExprResult ParsePostfixExpressionSuffix(ExprResult LHS,
++                                          bool InvokeOperand = false);
+   ExprResult ParseUnaryExprOrTypeTraitExpression();
+   ExprResult ParseBuiltinPrimaryExpression();
+   ExprResult ParseSYCLUniqueStableNameExpression();
+@@ -1971,12 +1973,14 @@ private:
+   //===--------------------------------------------------------------------===//
+   // C++ Expressions
+   ExprResult tryParseCXXIdExpression(CXXScopeSpec &SS, bool isAddressOfOperand,
+-                                     Token &Replacement);
++                                     Token &Replacement,
++                                     bool InvokeOperand = false);
+ 
+   ExprResult tryParseCXXPackIndexingExpression(ExprResult PackIdExpression);
+   ExprResult ParseCXXPackIndexingExpression(ExprResult PackIdExpression);
+ 
+-  ExprResult ParseCXXIdExpression(bool isAddressOfOperand = false);
++  ExprResult ParseCXXIdExpression(bool isAddressOfOperand = false,
++                                  bool InvokeOperand = false);
+ 
+   bool areTokensAdjacent(const Token &A, const Token &B);
+ 
+diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+index d8cc017..9b18d27 100644
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -6962,6 +6962,10 @@ public:
+   void CheckStaticArrayArgument(SourceLocation CallLoc, ParmVarDecl *Param,
+                                 const Expr *ArgExpr);
+ 
++  /// Build a qualified std::invoke call. Args[0] is the callable.
++  ExprResult ActOnInvokeExpr(Scope *S, SourceLocation AtLoc, MultiExprArg Args,
++                             SourceLocation EndLoc);
++
+   /// ActOnCallExpr - Handle a call to Fn with the specified array of arguments.
+   /// This provides the location of the left/right parens and a list of comma
+   /// locations.
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 57b7d2b..22763e5 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6622,6 +6622,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
+   Args.AddLastArg(CmdArgs, options::OPT_fconstexpr_steps_EQ);
+ 
+   Args.AddLastArg(CmdArgs, options::OPT_fexperimental_library);
++  Args.AddLastArg(CmdArgs, options::OPT_fexperimental_invoke);
+ 
+   if (Args.hasArg(options::OPT_fexperimental_new_constant_interpreter))
+     CmdArgs.push_back("-fexperimental-new-constant-interpreter");
+diff --git a/clang/lib/Lex/Lexer.cpp b/clang/lib/Lex/Lexer.cpp
+index 087c6f1..9247a58 100644
+--- a/clang/lib/Lex/Lexer.cpp
++++ b/clang/lib/Lex/Lexer.cpp
+@@ -4425,6 +4425,9 @@ LexStart:
+     // Objective C support.
+     if (CurPtr[-1] == '@' && LangOpts.ObjC)
+       Kind = tok::at;
++    else if (CurPtr[-1] == '@' && LangOpts.CPlusPlus23 &&
++             LangOpts.ExperimentalInvoke)
++      Kind = tok::at_invoke;
+     else
+       Kind = tok::unknown;
+     break;
+diff --git a/clang/lib/Parse/ParseExpr.cpp b/clang/lib/Parse/ParseExpr.cpp
+index 2fab1df..884ad89 100644
+--- a/clang/lib/Parse/ParseExpr.cpp
++++ b/clang/lib/Parse/ParseExpr.cpp
+@@ -1856,6 +1856,9 @@ ExprResult Parser::ParseCastExpression(CastParseKind ParseKind,
+     Res = ParseExpressionTrait();
+     break;
+ 
++  case tok::at_invoke:
++    Res = ParseInvokeExpression();
++    break;
+   case tok::at: {
+     if (NotPrimaryExpression)
+       *NotPrimaryExpression = true;
+@@ -1976,6 +1979,56 @@ ExprResult Parser::ParseCastExpression(CastParseKind ParseKind,
+   return Res;
+ }
+ 
++/// An invocation consumes the first argument list, if present. Subsequent
++/// postfix operators apply to the result, e.g. @factory(x)(y).
++ExprResult Parser::ParseInvokeExpression() {
++  SourceLocation AtLoc = ConsumeToken();
++  if (Tok.is(tok::l_brace)) {
++    // Reuse the lambda parser, including capture analysis, the return type
++    // and the control-flow boundary. No capture default at namespace scope.
++    LambdaIntroducer Intro;
++    Intro.Range = SourceRange(AtLoc, AtLoc);
++    if (getCurScope()->getFnParent()) {
++      Intro.Default = LCD_ByRef;
++      Intro.DefaultLoc = AtLoc;
++    }
++    ExprResult Block = ParseLambdaExpressionAfterIntroducer(Intro);
++    if (Block.isInvalid())
++      return ExprError();
++    SourceLocation End = Block.get()->getEndLoc();
++    return Actions.ActOnCallExpr(getCurScope(), Block.get(), End, {}, End);
++  }
++
++  ExprResult Fn;
++  if (Tok.isOneOf(tok::identifier, tok::coloncolon, tok::annot_cxxscope,
++                  tok::annot_template_id, tok::kw_operator))
++    Fn = ParseCXXIdExpression(/*isAddressOfOperand=*/false,
++                              /*InvokeOperand=*/true);
++  else if (Tok.isOneOf(tok::l_paren, tok::l_square, tok::kw_this))
++    Fn = ParseCastExpression(PrimaryExprOnly);
++  else
++    return ExprError(Diag(Tok, diag::err_expected_expression));
++  if (Fn.isInvalid())
++    return ExprError();
++  Fn = ParsePostfixExpressionSuffix(Fn, /*InvokeOperand=*/true);
++  if (Fn.isInvalid())
++    return ExprError();
++
++  ExprVector Args;
++  Args.push_back(Fn.get());
++  SourceLocation End = Fn.get()->getEndLoc();
++  if (Tok.is(tok::l_paren)) {
++    BalancedDelimiterTracker Parens(*this, tok::l_paren);
++    if (Parens.consumeOpen())
++      return ExprError();
++    bool Failed = Tok.isNot(tok::r_paren) && ParseExpressionList(Args);
++    if (Parens.consumeClose() || Failed)
++      return ExprError();
++    End = Parens.getCloseLocation();
++  }
++  return Actions.ActOnInvokeExpr(getCurScope(), AtLoc, Args, End);
++}
++
+ /// Once the leading part of a postfix-expression is parsed, this
+ /// method parses any suffixes that apply.
+ ///
+@@ -1998,12 +2051,15 @@ ExprResult Parser::ParseCastExpression(CastParseKind ParseKind,
+ ///         argument-expression-list ',' assignment-expression ...[opt]
+ /// \endverbatim
+ ExprResult
+-Parser::ParsePostfixExpressionSuffix(ExprResult LHS) {
++Parser::ParsePostfixExpressionSuffix(ExprResult LHS, bool InvokeOperand) {
+   // Now that the primary-expression piece of the postfix-expression has been
+   // parsed, see if there are any postfix-expression pieces here.
+   SourceLocation Loc;
+   auto SavedType = PreferredType;
+   while (true) {
++    // @table[i].fn(x) selects the callable before applying INVOKE.
++    if (InvokeOperand && !Tok.isOneOf(tok::l_square, tok::period, tok::arrow))
++      return LHS;
+     // Each iteration relies on preferred type for the whole expression.
+     PreferredType = SavedType;
+     switch (Tok.getKind()) {
+diff --git a/clang/lib/Parse/ParseExprCXX.cpp b/clang/lib/Parse/ParseExprCXX.cpp
+index 33a90e0..88b3a62 100644
+--- a/clang/lib/Parse/ParseExprCXX.cpp
++++ b/clang/lib/Parse/ParseExprCXX.cpp
+@@ -617,7 +617,8 @@ bool Parser::ParseOptionalCXXScopeSpecifier(
+ 
+ ExprResult Parser::tryParseCXXIdExpression(CXXScopeSpec &SS,
+                                            bool isAddressOfOperand,
+-                                           Token &Replacement) {
++                                           Token &Replacement,
++                                           bool InvokeOperand) {
+   ExprResult E;
+ 
+   // We may have already annotated this id-expression.
+@@ -668,8 +669,10 @@ ExprResult Parser::tryParseCXXIdExpression(CXXScopeSpec &SS,
+     if (isAddressOfOperand && isPostfixExpressionSuffixStart())
+       isAddressOfOperand = false;
+ 
++    // In @f(x), f is an argument, not the callee of an ordinary call.
+     E = Actions.ActOnIdExpression(
+-        getCurScope(), SS, TemplateKWLoc, Name, Tok.is(tok::l_paren),
++        getCurScope(), SS, TemplateKWLoc, Name,
++        !InvokeOperand && Tok.is(tok::l_paren),
+         isAddressOfOperand, /*CCC=*/nullptr, /*IsInlineAsmIdentifier=*/false,
+         &Replacement);
+     break;
+@@ -749,7 +752,8 @@ Parser::tryParseCXXPackIndexingExpression(ExprResult PackIdExpression) {
+ /// the only place where a qualified-id naming a non-static class member may
+ /// appear.
+ ///
+-ExprResult Parser::ParseCXXIdExpression(bool isAddressOfOperand) {
++ExprResult Parser::ParseCXXIdExpression(bool isAddressOfOperand,
++                                        bool InvokeOperand) {
+   // qualified-id:
+   //   '::'[opt] nested-name-specifier 'template'[opt] unqualified-id
+   //   '::' unqualified-id
+@@ -760,13 +764,14 @@ ExprResult Parser::ParseCXXIdExpression(bool isAddressOfOperand) {
+                                  /*EnteringContext=*/false);
+ 
+   Token Replacement;
+-  ExprResult Result =
+-      tryParseCXXIdExpression(SS, isAddressOfOperand, Replacement);
++  ExprResult Result = tryParseCXXIdExpression(SS, isAddressOfOperand,
++                                              Replacement, InvokeOperand);
+   if (Result.isUnset()) {
+     // If the ExprResult is valid but null, then typo correction suggested a
+     // keyword replacement that needs to be reparsed.
+     UnconsumeToken(Replacement);
+-    Result = tryParseCXXIdExpression(SS, isAddressOfOperand, Replacement);
++    Result = tryParseCXXIdExpression(SS, isAddressOfOperand, Replacement,
++                                     InvokeOperand);
+   }
+   assert(!Result.isUnset() && "Typo correction suggested a keyword replacement "
+                               "for a previous keyword suggestion");
+diff --git a/clang/lib/Parse/ParseStmt.cpp b/clang/lib/Parse/ParseStmt.cpp
+index cd45046..88d1140 100644
+--- a/clang/lib/Parse/ParseStmt.cpp
++++ b/clang/lib/Parse/ParseStmt.cpp
+@@ -16,6 +16,7 @@
+ #include "clang/Basic/PrettyStackTrace.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Basic/TokenKinds.h"
++#include "clang/Lex/Lexer.h"
+ #include "clang/Parse/LoopHint.h"
+ #include "clang/Parse/Parser.h"
+ #include "clang/Parse/RAIIObjectsForParser.h"
+@@ -173,6 +174,41 @@ private:
+ };
+ }
+ 
++// Tokenize only compiler-owned syntax. Preserve the original source locations
++// of the user's body and never subject the guard to user macro expansion.
++static void injectScopeExit(Preprocessor &PP, Token &Current, SourceLocation Loc,
++                            const std::string &Syntax, Expr *Body = nullptr) {
++  Token Storage;
++  Storage.startToken();
++  PP.CreateString(Syntax, Storage);
++  Lexer L(Storage.getLocation(), PP.getLangOpts(), Syntax.data(), Syntax.data(),
++          Syntax.data() + Syntax.size());
++  SmallVector<Token, 64> Tokens;
++  Token T;
++  do {
++    L.LexFromRawLexer(T);
++    if (T.is(tok::eof))
++      break;
++    if (T.is(tok::raw_identifier))
++      PP.LookUpIdentifierInfo(T);
++    T.setLocation(PP.getSourceManager().createExpansionLoc(
++        T.getLocation(), Loc, Loc, T.getLength()));
++    if (Body && T.is(tok::identifier) &&
++        T.getIdentifierInfo()->getName() == "__scope_body") {
++      T.setKind(tok::annot_primary_expr);
++      T.setAnnotationRange(Body->getSourceRange());
++      T.setAnnotationValue(ExprResult(Body).getAsOpaquePointer());
++    }
++    Tokens.push_back(T);
++  } while (true);
++  Tokens.push_back(Current);
++  auto Owned = std::make_unique<Token[]>(Tokens.size());
++  llvm::copy(Tokens, Owned.get());
++  PP.EnterTokenStream(std::move(Owned), Tokens.size(),
++                      /*DisableMacroExpansion=*/true, /*IsReinject=*/true);
++  PP.Lex(Current);
++}
++
+ StmtResult Parser::ParseStatementOrDeclarationAfterAttributes(
+     StmtVector &Stmts, ParsedStmtContext StmtCtx,
+     SourceLocation *TrailingElseLoc, ParsedAttributes &CXX11Attrs,
+@@ -187,6 +223,43 @@ StmtResult Parser::ParseStatementOrDeclarationAfterAttributes(
+ Retry:
+   tok::TokenKind Kind  = Tok.getKind();
+   SourceLocation AtLoc;
++  if (Kind == tok::tilde && getLangOpts().ExperimentalInvoke &&
++      getLangOpts().CPlusPlus23 && !getLangOpts().ObjC &&
++      NextToken().is(tok::l_brace)) {
++    ProhibitAttributes(CXX11Attrs);
++    ProhibitAttributes(GNUAttrs);
++    SourceLocation Start = ConsumeToken();
++    LambdaIntroducer Intro;
++    Intro.Range = SourceRange(Start, Start);
++    Intro.Default = LCD_ByRef;
++    Intro.DefaultLoc = Start;
++    injectScopeExit(PP, Tok, Start, "() -> void");
++    ExprResult Body = ParseLambdaExpressionAfterIntroducer(Intro);
++    if (!Body.isUsable())
++      return StmtError();
++
++    // A real automatic object makes destruction order, exceptional exits,
++    // jump restrictions and constant evaluation ordinary C++ semantics.
++    // Pass the already parsed lambda once, including in dependent contexts.
++    std::string Name = "__scope_exit_" + std::to_string(Start.getRawEncoding());
++    injectScopeExit(PP, Tok, Start, "auto " + Name + R"cpp( =
++        [__fn = __scope_body] {
++          struct __scope_guard {
++            decltype(__fn) __action;
++            constexpr ~__scope_guard() noexcept { __action(); }
++          };
++          return __scope_guard{__fn};
++        }();)cpp", Body.get());
++    SourceLocation End;
++    DeclGroupPtrTy DG = ParseSimpleDeclaration(DeclaratorContext::Block, End,
++                                               CXX11Attrs, GNUAttrs, true);
++    DeclGroupRef Guard = DG.get();
++    if (!Guard.isNull() && Guard.isSingleDecl()) {
++      Guard.getSingleDecl()->setImplicit();
++      Guard.getSingleDecl()->setLocation(Start);
++    }
++    return Actions.ActOnDeclStmt(DG, Start, Body.get()->getEndLoc());
++  }
+   switch (Kind) {
+   case tok::at: // May be a @try or @throw statement
+     {
+diff --git a/clang/lib/Sema/JumpDiagnostics.cpp b/clang/lib/Sema/JumpDiagnostics.cpp
+index 4b92d67..6e907cc 100644
+--- a/clang/lib/Sema/JumpDiagnostics.cpp
++++ b/clang/lib/Sema/JumpDiagnostics.cpp
+@@ -156,6 +156,12 @@ static ScopePair GetDiagForGotoScopeDecl(Sema &S, const Decl *D) {
+       return ScopePair(diag::note_protected_by_cleanup,
+                        diag::note_exits_cleanup);
+ 
++    // MS compatibility permits some jumps over initialized locals. Skipping
++    // registration would leave the destructor with an uninitialized closure.
++    if (VD->isImplicit() && VD->getIdentifier() &&
++        VD->getName().starts_with("__scope_exit_"))
++      return ScopePair(diag::note_protected_by_scope_exit, diag::note_exits_dtor);
++
+     if (VD->hasLocalStorage()) {
+       switch (VD->getType().isDestructedType()) {
+       case QualType::DK_objc_strong_lifetime:
+diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
+index 23d0f95..ef0eab3 100644
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -6435,6 +6435,27 @@ static void DiagnosedUnqualifiedCallsToStdFunctions(Sema &S,
+       << FixItHint::CreateInsertion(DRE->getLocation(), "std::");
+ }
+ 
++ExprResult Sema::ActOnInvokeExpr(Scope *S, SourceLocation AtLoc,
++                                 MultiExprArg Args, SourceLocation EndLoc) {
++  NamespaceDecl *Std = getStdNamespace();
++  LookupResult R(*this, &PP.getIdentifierTable().get("invoke"), AtLoc,
++                 LookupOrdinaryName);
++  if (!Std || !LookupQualifiedName(R, Std))
++    return ExprError(Diag(AtLoc, diag::err_invoke_needs_functional));
++  if (R.isAmbiguous())
++    return ExprError();
++
++  // Keep the qualifier in dependent calls too. In particular, a free
++  // invoke() in the callable's namespace must never participate via ADL.
++  CXXScopeSpec SS;
++  SS.MakeGlobal(Context, AtLoc);
++  SS.Extend(Context, Std, AtLoc, AtLoc);
++  ExprResult Invoke = BuildDeclarationNameExpr(SS, R, /*NeedsADL=*/false);
++  if (Invoke.isInvalid())
++    return ExprError();
++  return ActOnCallExpr(S, Invoke.get(), AtLoc, Args, EndLoc);
++}
++
+ ExprResult Sema::ActOnCallExpr(Scope *Scope, Expr *Fn, SourceLocation LParenLoc,
+                                MultiExprArg ArgExprs, SourceLocation RParenLoc,
+                                Expr *ExecConfig) {
+diff --git a/clang/test/Parser/experimental-invoke.cpp b/clang/test/Parser/experimental-invoke.cpp
+new file mode 100644
+index 0000000..e7db7b5
+--- /dev/null
++++ b/clang/test/Parser/experimental-invoke.cpp
+@@ -0,0 +1,59 @@
++// RUN: %clang_cc1 -std=c++23 -fexperimental-invoke -fsyntax-only -verify %s
++// RUN: %clang_cc1 -std=c++23 -fsyntax-only -verify=off -DOFF %s
++// RUN: %clang_cc1 -std=c++20 -fexperimental-invoke -fsyntax-only -verify=off -DOFF %s
++
++#ifdef OFF
++int i = @{ return 1; }; // off-error {{expected expression}}
++void disabled() { ~{} } // off-error {{expected expression}}
++#else
++constexpr int one() { return 1; }
++static_assert(@{ return one(); } == 1);
++int missing = @one; // expected-error {{include <functional>}}
++
++// clang -cc1 tests are independent of the host standard library.
++namespace std {
++template<class F, class... A>
++constexpr decltype(auto) invoke(F &&f, A &&...a) {
++  return static_cast<F &&>(f)(static_cast<A &&>(a)...);
++}
++}
++
++constexpr int sum(int a, int b) { return a + b; }
++constexpr int example(int n) {
++  int x = 0;
++  @{ ++x; };
++  return @{
++    if (!n)
++      return @one;
++    return @sum(x, @{ return n; });
++  };
++}
++static_assert(example(0) == 1 && example(41) == 42);
++static_assert(@one() == 1);
++static_assert(@[](int n) { return n; }(42) == 42);
++#define INVOKE(F, X, Y) @F(X, Y)
++static_assert(INVOKE(sum, 19, 23) == 42);
++
++#define LATER(X) ~{ ++X; }
++template<class T> constexpr T cleanup(T n) {
++  { LATER(n) LATER(n) ~{ n *= 2; } }
++  return n;
++}
++static_assert(cleanup(20) == 42);
++static_assert(~0 == -1);
++
++void skip() {
++  goto done; // expected-error {{cannot jump}}
++  ~{} // expected-note {{jump bypasses registration of a scope destructor}}
++done:
++  return;
++}
++
++void bad() {
++  for (;;) {
++    @{ break; }; // expected-error {{'break' statement not in loop or switch statement}}
++    break;
++  }
++  int i = @; // expected-error {{expected expression}}
++}
++#endif

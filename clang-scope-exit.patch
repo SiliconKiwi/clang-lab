@@ -1,0 +1,175 @@
+diff --git a/clang/include/clang/Basic/DiagnosticSemaKinds.td b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+index 7590f28..3aea406 100644
+--- a/clang/include/clang/Basic/DiagnosticSemaKinds.td
++++ b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+@@ -6519,6 +6519,8 @@ def note_indirect_goto_target : Note<
+   "possible target of %select{indirect|asm}0 goto statement">;
+ def note_protected_by_variable_init : Note<
+   "jump bypasses variable initialization">;
++def note_protected_by_scope_exit : Note<
++  "jump bypasses registration of a scope destructor">;
+ def note_protected_by_variable_nontriv_destructor : Note<
+   "jump bypasses variable with a non-trivial destructor">;
+ def note_protected_by_variable_non_pod : Note<
+diff --git a/clang/include/clang/Driver/Options.td b/clang/include/clang/Driver/Options.td
+index f38e27c..40b344a 100644
+--- a/clang/include/clang/Driver/Options.td
++++ b/clang/include/clang/Driver/Options.td
+@@ -2067,7 +2067,7 @@ def fconstexpr_steps_EQ : Joined<["-"], "fconstexpr-steps=">, Group<f_Group>,
+   HelpText<"Set the maximum number of steps in constexpr function evaluation">,
+   MarshallingInfoInt<LangOpts<"ConstexprStepLimit">, "1048576">;
+ def fexperimental_invoke : Flag<["-"], "fexperimental-invoke">, Group<f_Group>,
+-  HelpText<"Enable @ invocation and immediate block expressions in C++23 and later">,
++  HelpText<"Enable @ invocation, immediate blocks and ~{...} scope destructors in C++23 and later">,
+   Visibility<[ClangOption, CC1Option]>,
+   MarshallingInfoFlag<LangOpts<"ExperimentalInvoke">>;
+ def fexperimental_new_constant_interpreter : Flag<["-"], "fexperimental-new-constant-interpreter">, Group<f_Group>,
+diff --git a/clang/lib/Parse/ParseStmt.cpp b/clang/lib/Parse/ParseStmt.cpp
+index cd45046..88d1140 100644
+--- a/clang/lib/Parse/ParseStmt.cpp
++++ b/clang/lib/Parse/ParseStmt.cpp
+@@ -16,6 +16,7 @@
+ #include "clang/Basic/PrettyStackTrace.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Basic/TokenKinds.h"
++#include "clang/Lex/Lexer.h"
+ #include "clang/Parse/LoopHint.h"
+ #include "clang/Parse/Parser.h"
+ #include "clang/Parse/RAIIObjectsForParser.h"
+@@ -173,6 +174,41 @@ private:
+ };
+ }
+ 
++// Tokenize only compiler-owned syntax. Preserve the original source locations
++// of the user's body and never subject the guard to user macro expansion.
++static void injectScopeExit(Preprocessor &PP, Token &Current, SourceLocation Loc,
++                            const std::string &Syntax, Expr *Body = nullptr) {
++  Token Storage;
++  Storage.startToken();
++  PP.CreateString(Syntax, Storage);
++  Lexer L(Storage.getLocation(), PP.getLangOpts(), Syntax.data(), Syntax.data(),
++          Syntax.data() + Syntax.size());
++  SmallVector<Token, 64> Tokens;
++  Token T;
++  do {
++    L.LexFromRawLexer(T);
++    if (T.is(tok::eof))
++      break;
++    if (T.is(tok::raw_identifier))
++      PP.LookUpIdentifierInfo(T);
++    T.setLocation(PP.getSourceManager().createExpansionLoc(
++        T.getLocation(), Loc, Loc, T.getLength()));
++    if (Body && T.is(tok::identifier) &&
++        T.getIdentifierInfo()->getName() == "__scope_body") {
++      T.setKind(tok::annot_primary_expr);
++      T.setAnnotationRange(Body->getSourceRange());
++      T.setAnnotationValue(ExprResult(Body).getAsOpaquePointer());
++    }
++    Tokens.push_back(T);
++  } while (true);
++  Tokens.push_back(Current);
++  auto Owned = std::make_unique<Token[]>(Tokens.size());
++  llvm::copy(Tokens, Owned.get());
++  PP.EnterTokenStream(std::move(Owned), Tokens.size(),
++                      /*DisableMacroExpansion=*/true, /*IsReinject=*/true);
++  PP.Lex(Current);
++}
++
+ StmtResult Parser::ParseStatementOrDeclarationAfterAttributes(
+     StmtVector &Stmts, ParsedStmtContext StmtCtx,
+     SourceLocation *TrailingElseLoc, ParsedAttributes &CXX11Attrs,
+@@ -187,6 +223,43 @@ StmtResult Parser::ParseStatementOrDeclarationAfterAttributes(
+ Retry:
+   tok::TokenKind Kind  = Tok.getKind();
+   SourceLocation AtLoc;
++  if (Kind == tok::tilde && getLangOpts().ExperimentalInvoke &&
++      getLangOpts().CPlusPlus23 && !getLangOpts().ObjC &&
++      NextToken().is(tok::l_brace)) {
++    ProhibitAttributes(CXX11Attrs);
++    ProhibitAttributes(GNUAttrs);
++    SourceLocation Start = ConsumeToken();
++    LambdaIntroducer Intro;
++    Intro.Range = SourceRange(Start, Start);
++    Intro.Default = LCD_ByRef;
++    Intro.DefaultLoc = Start;
++    injectScopeExit(PP, Tok, Start, "() -> void");
++    ExprResult Body = ParseLambdaExpressionAfterIntroducer(Intro);
++    if (!Body.isUsable())
++      return StmtError();
++
++    // A real automatic object makes destruction order, exceptional exits,
++    // jump restrictions and constant evaluation ordinary C++ semantics.
++    // Pass the already parsed lambda once, including in dependent contexts.
++    std::string Name = "__scope_exit_" + std::to_string(Start.getRawEncoding());
++    injectScopeExit(PP, Tok, Start, "auto " + Name + R"cpp( =
++        [__fn = __scope_body] {
++          struct __scope_guard {
++            decltype(__fn) __action;
++            constexpr ~__scope_guard() noexcept { __action(); }
++          };
++          return __scope_guard{__fn};
++        }();)cpp", Body.get());
++    SourceLocation End;
++    DeclGroupPtrTy DG = ParseSimpleDeclaration(DeclaratorContext::Block, End,
++                                               CXX11Attrs, GNUAttrs, true);
++    DeclGroupRef Guard = DG.get();
++    if (!Guard.isNull() && Guard.isSingleDecl()) {
++      Guard.getSingleDecl()->setImplicit();
++      Guard.getSingleDecl()->setLocation(Start);
++    }
++    return Actions.ActOnDeclStmt(DG, Start, Body.get()->getEndLoc());
++  }
+   switch (Kind) {
+   case tok::at: // May be a @try or @throw statement
+     {
+diff --git a/clang/lib/Sema/JumpDiagnostics.cpp b/clang/lib/Sema/JumpDiagnostics.cpp
+index 4b92d67..6e907cc 100644
+--- a/clang/lib/Sema/JumpDiagnostics.cpp
++++ b/clang/lib/Sema/JumpDiagnostics.cpp
+@@ -156,6 +156,12 @@ static ScopePair GetDiagForGotoScopeDecl(Sema &S, const Decl *D) {
+       return ScopePair(diag::note_protected_by_cleanup,
+                        diag::note_exits_cleanup);
+ 
++    // MS compatibility permits some jumps over initialized locals. Skipping
++    // registration would leave the destructor with an uninitialized closure.
++    if (VD->isImplicit() && VD->getIdentifier() &&
++        VD->getName().starts_with("__scope_exit_"))
++      return ScopePair(diag::note_protected_by_scope_exit, diag::note_exits_dtor);
++
+     if (VD->hasLocalStorage()) {
+       switch (VD->getType().isDestructedType()) {
+       case QualType::DK_objc_strong_lifetime:
+diff --git a/clang/test/Parser/experimental-invoke.cpp b/clang/test/Parser/experimental-invoke.cpp
+index d0a0821..e7db7b5 100644
+--- a/clang/test/Parser/experimental-invoke.cpp
++++ b/clang/test/Parser/experimental-invoke.cpp
+@@ -4,6 +4,7 @@
+ 
+ #ifdef OFF
+ int i = @{ return 1; }; // off-error {{expected expression}}
++void disabled() { ~{} } // off-error {{expected expression}}
+ #else
+ constexpr int one() { return 1; }
+ static_assert(@{ return one(); } == 1);
+@@ -33,6 +34,21 @@ static_assert(@[](int n) { return n; }(42) == 42);
+ #define INVOKE(F, X, Y) @F(X, Y)
+ static_assert(INVOKE(sum, 19, 23) == 42);
+ 
++#define LATER(X) ~{ ++X; }
++template<class T> constexpr T cleanup(T n) {
++  { LATER(n) LATER(n) ~{ n *= 2; } }
++  return n;
++}
++static_assert(cleanup(20) == 42);
++static_assert(~0 == -1);
++
++void skip() {
++  goto done; // expected-error {{cannot jump}}
++  ~{} // expected-note {{jump bypasses registration of a scope destructor}}
++done:
++  return;
++}
++
+ void bad() {
+   for (;;) {
+     @{ break; }; // expected-error {{'break' statement not in loop or switch statement}}

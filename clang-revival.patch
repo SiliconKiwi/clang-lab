@@ -1,0 +1,329 @@
+diff --git a/clang/lib/Parse/ExperimentalSyntax.h b/clang/lib/Parse/ExperimentalSyntax.h
+new file mode 100644
+index 0000000..e5fdfdd
+--- /dev/null
++++ b/clang/lib/Parse/ExperimentalSyntax.h
+@@ -0,0 +1,50 @@
++// Experimental C++23 syntax. Preserve source locations on user tokens and
++// never macro-expand them a second time. Only fixed scaffolding is lexed here.
++#ifndef LLVM_CLANG_LIB_PARSE_EXPERIMENTALSYNTAX_H
++#define LLVM_CLANG_LIB_PARSE_EXPERIMENTALSYNTAX_H
++
++#include "clang/Basic/SourceManager.h"
++#include "clang/Lex/Lexer.h"
++#include "clang/Lex/Preprocessor.h"
++
++namespace clang::experimental {
++inline bool enabled(const LangOptions &Opts) {
++  return Opts.ExperimentalInvoke && Opts.CPlusPlus23 && !Opts.ObjC;
++}
++
++inline void append(Preprocessor &PP, SmallVectorImpl<Token> &Out,
++                   SourceLocation Loc, const std::string &Text,
++                   ArrayRef<Token> Splice = {}) {
++  Token Storage;
++  Storage.startToken();
++  PP.CreateString(Text, Storage);
++  Lexer L(Storage.getLocation(), PP.getLangOpts(), Text.data(), Text.data(),
++          Text.data() + Text.size());
++  Token T;
++  for (;;) {
++    L.LexFromRawLexer(T);
++    if (T.is(tok::eof))
++      break;
++    if (T.is(tok::raw_identifier)) {
++      if (T.getRawIdentifier() == "__splice" && !Splice.empty()) {
++        Out.append(Splice.begin(), Splice.end());
++        continue;
++      }
++      PP.LookUpIdentifierInfo(T);
++    }
++    T.setLocation(PP.getSourceManager().createExpansionLoc(
++        T.getLocation(), Loc, Loc, T.getLength()));
++    Out.push_back(T);
++  }
++}
++
++inline void inject(Preprocessor &PP, Token &Current, SmallVectorImpl<Token> &T) {
++  T.push_back(Current);
++  auto Owned = std::make_unique<Token[]>(T.size());
++  llvm::copy(T, Owned.get());
++  PP.EnterTokenStream(std::move(Owned), T.size(), /*DisableMacroExpansion=*/true,
++                      /*IsReinject=*/true);
++  PP.Lex(Current);
++}
++} // namespace clang::experimental
++#endif
+diff --git a/clang/lib/Parse/ParseExpr.cpp b/clang/lib/Parse/ParseExpr.cpp
+index 884ad89..d3b81ea 100644
+--- a/clang/lib/Parse/ParseExpr.cpp
++++ b/clang/lib/Parse/ParseExpr.cpp
+@@ -21,6 +21,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "clang/AST/ASTContext.h"
++#include "ExperimentalSyntax.h"
+ #include "clang/AST/Availability.h"
+ #include "clang/AST/ExprCXX.h"
+ #include "clang/AST/LocInfoType.h"
+@@ -446,9 +447,19 @@ bool Parser::isFoldOperator(tok::TokenKind Kind) const {
+ /// precedence of at least \p MinPrec.
+ ExprResult
+ Parser::ParseRHSOfBinaryExpression(ExprResult LHS, prec::Level MinPrec) {
+-  prec::Level NextTokPrec = getBinOpPrecedence(Tok.getKind(),
+-                                               GreaterThanIsOperator,
+-                                               getLangOpts().CPlusPlus11);
++  // Two adjacent punctuation tokens, never the alternative spelling 'bitor'.
++  // The pipeline consumes a named call stage, not an arbitrary binary RHS.
++  auto IsPipe = [&] {
++    return Tok.is(tok::pipe) && Tok.getLength() == 1 &&
++           experimental::enabled(getLangOpts()) && NextToken().is(tok::greater) &&
++           areTokensAdjacent(Tok, NextToken());
++  };
++  auto Precedence = [&] {
++    return IsPipe() ? prec::Conditional
++                    : getBinOpPrecedence(Tok.getKind(), GreaterThanIsOperator,
++                                         getLangOpts().CPlusPlus11);
++  };
++  prec::Level NextTokPrec = Precedence();
+   SourceLocation ColonLoc;
+ 
+   auto SavedType = PreferredType;
+@@ -461,6 +472,39 @@ Parser::ParseRHSOfBinaryExpression(ExprResult LHS, prec::Level MinPrec) {
+     if (NextTokPrec < MinPrec)
+       return LHS;
+ 
++    // P2672 left-thread experiment. Keep the original expression node: no
++    // copy, decay, temporary binding or second evaluation of the input.
++    if (IsPipe()) {
++      ConsumeToken();
++      ConsumeToken();
++      if (!LHS.isUsable())
++        return ExprError();
++      if (!Tok.isOneOf(tok::identifier, tok::coloncolon, tok::annot_cxxscope,
++                       tok::annot_template_id))
++        return ExprError(Diag(Tok, diag::err_expected) << tok::identifier);
++      ExprResult Fn = ParseCXXIdExpression();
++      if (!Fn.isUsable())
++        return ExprError();
++      if (Tok.isNot(tok::l_paren))
++        return ExprError(Diag(Tok, diag::err_expected) << tok::l_paren);
++      BalancedDelimiterTracker Parens(*this, tok::l_paren);
++      if (Parens.consumeOpen())
++        return ExprError();
++      ExprVector Args;
++      Args.push_back(LHS.get());
++      bool Failed = Tok.isNot(tok::r_paren) && ParseExpressionList(Args);
++      if (Parens.consumeClose() || Failed)
++        return ExprError();
++      LHS = Actions.ActOnCallExpr(getCurScope(), Fn.get(),
++                                 Parens.getOpenLocation(), Args,
++                                 Parens.getCloseLocation());
++      if (!LHS.isUsable())
++        return ExprError();
++      LHS = ParsePostfixExpressionSuffix(LHS);
++      NextTokPrec = Precedence();
++      continue;
++    }
++
+     // Consume the operator, saving the operator token for error reporting.
+     Token OpToken = Tok;
+     ConsumeToken();
+@@ -605,8 +649,7 @@ Parser::ParseRHSOfBinaryExpression(ExprResult LHS, prec::Level MinPrec) {
+     // Remember the precedence of this operator and get the precedence of the
+     // operator immediately to the right of the RHS.
+     prec::Level ThisPrec = NextTokPrec;
+-    NextTokPrec = getBinOpPrecedence(Tok.getKind(), GreaterThanIsOperator,
+-                                     getLangOpts().CPlusPlus11);
++    NextTokPrec = Precedence();
+ 
+     // Assignment and conditional expressions are right-associative.
+     bool isRightAssoc = ThisPrec == prec::Conditional ||
+@@ -639,8 +682,7 @@ Parser::ParseRHSOfBinaryExpression(ExprResult LHS, prec::Level MinPrec) {
+         LHS = ExprError();
+       }
+ 
+-      NextTokPrec = getBinOpPrecedence(Tok.getKind(), GreaterThanIsOperator,
+-                                       getLangOpts().CPlusPlus11);
++      NextTokPrec = Precedence();
+     }
+ 
+     if (!RHS.isInvalid() && RHSIsInitList) {
+@@ -1866,6 +1908,38 @@ ExprResult Parser::ParseCastExpression(CastParseKind ParseKind,
+     return ParseObjCAtExpression(AtLoc);
+   }
+   case tok::caret:
++    // P3312-inspired explicit lift. Keep Blocks and binary XOR unchanged.
++    if (experimental::enabled(getLangOpts()) && !getLangOpts().Blocks &&
++        Tok.getLength() == 1) {
++      SourceLocation Start = ConsumeToken();
++      SmallVector<Token, 8> Name;
++      if (Tok.is(tok::coloncolon)) {
++        Name.push_back(Tok);
++        ConsumeToken();
++      }
++      for (;;) {
++        if (Tok.isNot(tok::identifier))
++          return ExprError(Diag(Tok, diag::err_expected) << tok::identifier);
++        Name.push_back(Tok);
++        ConsumeToken();
++        if (Tok.isNot(tok::coloncolon))
++          break;
++        Name.push_back(Tok);
++        ConsumeToken();
++      }
++      SmallVector<Token, 64> Code;
++      // A trailing return type keeps substitution failures in the immediate
++      // context. Forward each argument with its original value category.
++      experimental::append(PP, Code, Start, R"cpp(
++        [](auto&&... __args)
++          noexcept(noexcept(__splice(static_cast<decltype(__args)&&>(__args)...)))
++          -> decltype(__splice(static_cast<decltype(__args)&&>(__args)...)) {
++          return __splice(static_cast<decltype(__args)&&>(__args)...);
++        })cpp", Name);
++      experimental::inject(PP, Tok, Code);
++      Res = ParseLambdaExpression();
++      break;
++    }
+     Res = ParseBlockLiteralExpression();
+     break;
+   case tok::code_completion: {
+diff --git a/clang/lib/Parse/ParseStmt.cpp b/clang/lib/Parse/ParseStmt.cpp
+index 88d1140..a01eea7 100644
+--- a/clang/lib/Parse/ParseStmt.cpp
++++ b/clang/lib/Parse/ParseStmt.cpp
+@@ -16,7 +16,7 @@
+ #include "clang/Basic/PrettyStackTrace.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Basic/TokenKinds.h"
+-#include "clang/Lex/Lexer.h"
++#include "ExperimentalSyntax.h"
+ #include "clang/Parse/LoopHint.h"
+ #include "clang/Parse/Parser.h"
+ #include "clang/Parse/RAIIObjectsForParser.h"
+@@ -178,35 +178,18 @@ private:
+ // of the user's body and never subject the guard to user macro expansion.
+ static void injectScopeExit(Preprocessor &PP, Token &Current, SourceLocation Loc,
+                             const std::string &Syntax, Expr *Body = nullptr) {
+-  Token Storage;
+-  Storage.startToken();
+-  PP.CreateString(Syntax, Storage);
+-  Lexer L(Storage.getLocation(), PP.getLangOpts(), Syntax.data(), Syntax.data(),
+-          Syntax.data() + Syntax.size());
+   SmallVector<Token, 64> Tokens;
+-  Token T;
+-  do {
+-    L.LexFromRawLexer(T);
+-    if (T.is(tok::eof))
+-      break;
+-    if (T.is(tok::raw_identifier))
+-      PP.LookUpIdentifierInfo(T);
+-    T.setLocation(PP.getSourceManager().createExpansionLoc(
+-        T.getLocation(), Loc, Loc, T.getLength()));
+-    if (Body && T.is(tok::identifier) &&
+-        T.getIdentifierInfo()->getName() == "__scope_body") {
+-      T.setKind(tok::annot_primary_expr);
+-      T.setAnnotationRange(Body->getSourceRange());
+-      T.setAnnotationValue(ExprResult(Body).getAsOpaquePointer());
+-    }
+-    Tokens.push_back(T);
+-  } while (true);
+-  Tokens.push_back(Current);
+-  auto Owned = std::make_unique<Token[]>(Tokens.size());
+-  llvm::copy(Tokens, Owned.get());
+-  PP.EnterTokenStream(std::move(Owned), Tokens.size(),
+-                      /*DisableMacroExpansion=*/true, /*IsReinject=*/true);
+-  PP.Lex(Current);
++  if (Body) {
++    Token Callback;
++    Callback.startToken();
++    Callback.setKind(tok::annot_primary_expr);
++    Callback.setAnnotationRange(Body->getSourceRange());
++    Callback.setAnnotationValue(ExprResult(Body).getAsOpaquePointer());
++    experimental::append(PP, Tokens, Loc, Syntax, Callback);
++  } else {
++    experimental::append(PP, Tokens, Loc, Syntax);
++  }
++  experimental::inject(PP, Current, Tokens);
+ }
+ 
+ StmtResult Parser::ParseStatementOrDeclarationAfterAttributes(
+@@ -243,7 +226,7 @@ Retry:
+     // Pass the already parsed lambda once, including in dependent contexts.
+     std::string Name = "__scope_exit_" + std::to_string(Start.getRawEncoding());
+     injectScopeExit(PP, Tok, Start, "auto " + Name + R"cpp( =
+-        [__fn = __scope_body] {
++        [__fn = __splice] {
+           struct __scope_guard {
+             decltype(__fn) __action;
+             constexpr ~__scope_guard() noexcept { __action(); }
+@@ -1602,6 +1585,69 @@ StmtResult Parser::ParseIfStatement(SourceLocation *TrailingElseLoc) {
+   assert(Tok.is(tok::kw_if) && "Not an if stmt!");
+   SourceLocation IfLoc = ConsumeToken();  // eat the 'if'.
+ 
++  // P3784: restrict recognition to a previously ill-formed auto declaration.
++  // Do not scan for arbitrary colons (conditional expressions, labels, etc.).
++  auto IsRangeIf = [&] {
++    if (!experimental::enabled(getLangOpts()) || Tok.isNot(tok::l_paren))
++      return false;
++    unsigned I = 1;
++    if (GetLookAheadToken(I).is(tok::kw_const))
++      ++I;
++    if (GetLookAheadToken(I++).isNot(tok::kw_auto))
++      return false;
++    if (GetLookAheadToken(I).is(tok::kw_const))
++      ++I;
++    if (GetLookAheadToken(I).isOneOf(tok::amp, tok::ampamp))
++      ++I;
++    return GetLookAheadToken(I).is(tok::identifier) &&
++           GetLookAheadToken(I + 1).is(tok::colon);
++  };
++  if (IsRangeIf()) {
++    // Reuse Clang's range-for lookup, reference binding and loop cleanups.
++    // One pass, including for sentinel-terminated input ranges. No empty()
++    // query, duplicate begin(), or speculative dereference.
++    std::string Seen = "__range_seen_" + std::to_string(IfLoc.getRawEncoding());
++    CachedTokens Code;
++    experimental::append(PP, Code, IfLoc, "{ bool " + Seen + " = false; for ");
++    auto TakeGroup = [&](tok::TokenKind Open, tok::TokenKind Close) {
++      if (Tok.isNot(Open)) {
++        Diag(Tok, diag::err_expected) << Open;
++        return false;
++      }
++      Code.push_back(Tok);
++      ConsumeAnyToken();
++      if (ConsumeAndStoreUntil(Close, Code, /*StopAtSemi=*/false))
++        return true;
++      Diag(Tok, diag::err_expected) << Close;
++      return false;
++    };
++    if (!TakeGroup(tok::l_paren, tok::r_paren))
++      return StmtError();
++    if (Tok.isNot(tok::l_brace)) {
++      Diag(Tok, diag::err_expected) << tok::l_brace;
++      return StmtError();
++    }
++    Code.push_back(Tok);
++    ConsumeBrace();
++    experimental::append(PP, Code, IfLoc, Seen + " = true;");
++    if (!ConsumeAndStoreUntil(tok::r_brace, Code, /*StopAtSemi=*/false)) {
++      Diag(Tok, diag::err_expected) << tok::r_brace;
++      return StmtError();
++    }
++    if (Tok.is(tok::kw_else)) {
++      SourceLocation ElseLoc = ConsumeToken();
++      experimental::append(PP, Code, ElseLoc, "if (!" + Seen + ") do ");
++      if (!TakeGroup(tok::l_brace, tok::r_brace))
++        return StmtError();
++      experimental::append(PP, Code, ElseLoc, "while (false);");
++    } else {
++      experimental::append(PP, Code, IfLoc, "(void)" + Seen + ";");
++    }
++    experimental::append(PP, Code, IfLoc, "}");
++    experimental::inject(PP, Tok, Code);
++    return ParseCompoundStatement();
++  }
++
+   bool IsConstexpr = false;
+   bool IsConsteval = false;
+   SourceLocation NotLocation;

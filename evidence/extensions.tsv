@@ -1,0 +1,11 @@
+probe	pedantic	GNU	MS	Blocks
+GNU statement expression	reject	accept	accept	accept
+GNU case range	reject	accept	accept	accept
+GNU vector_size	accept	accept	accept	accept
+C compound literal	reject	accept	accept	accept
+reordered designators	reject	warn	warn	warn
+Clang swizzle	accept	accept	accept	accept
+Clang Block	reject	reject	reject	accept
+MS property	reject	reject	accept	reject
+MS __if_exists	reject	reject	accept	reject
+MS __finally	reject	reject	accept	reject
